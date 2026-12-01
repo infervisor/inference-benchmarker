@@ -797,25 +797,53 @@ impl SyntheticRequestGenerator {
 impl TextRequestGenerator for SyntheticRequestGenerator {
     fn generate_request(&mut self) -> TextGenerationRequest {
         let num_tokens = self.prompt_options.sample().unwrap_or(1);
-        let vocab = self.tokenizer.get_vocab_size(false).max(1) as u32;
-        let mut rng = rand::rng();
-        let ids: Vec<u32> = (0..num_tokens)
-            .map(|_| rng.random_range(0..vocab))
-            .collect();
+        let (prompt, num_prompt_tokens) = text_of_length(&self.tokenizer, num_tokens);
         let (decode, decode_floor) = self
             .decode_options
             .as_ref()
             .map(TokenizeOptions::sample_decode)
             .unwrap_or_default();
         TextGenerationRequest {
-            prompt: self.tokenizer.decode(&ids, true).unwrap_or_default(),
-            num_prompt_tokens: num_tokens,
+            prompt,
+            num_prompt_tokens,
             num_decode_tokens: decode,
             min_decode_tokens: decode_floor,
             ..Default::default()
         }
     }
     fn callback(&mut self, _request: Arc<TextGenerationRequest>, _response: &str) {}
+}
+
+/// Text the tokenizer counts as `num_tokens` tokens, and that count.
+///
+/// Random token ids do not survive a round trip: decoded and tokenized
+/// again, as a server does, they come back as more tokens (about a fifth
+/// more), so a "1,000-token" prompt measured 1,180. The text is therefore
+/// re-tokenized and cut or topped up until its own count is the target; the
+/// count returned is always the tokenizer's count of the returned text, so
+/// a round that does not converge is reported as it is, not as the target.
+pub fn text_of_length(tokenizer: &Tokenizer, num_tokens: u64) -> (String, u64) {
+    let vocab = tokenizer.get_vocab_size(false).max(1) as u32;
+    let want = usize::try_from(num_tokens).unwrap_or(usize::MAX);
+    let mut rng = rand::rng();
+    let mut ids: Vec<u32> = (0..want).map(|_| rng.random_range(0..vocab)).collect();
+    let mut text = String::new();
+    let mut counted: Vec<u32> = Vec::new();
+    for _ in 0..8 {
+        text = tokenizer.decode(&ids, true).unwrap_or_default();
+        counted = tokenizer
+            .encode(text.as_str(), false)
+            .map(|e| e.get_ids().to_vec())
+            .unwrap_or_default();
+        if counted.len() == want {
+            break;
+        }
+        ids = counted.clone();
+        ids.truncate(want);
+        let missing = want.saturating_sub(ids.len());
+        ids.extend((0..missing).map(|_| rng.random_range(0..vocab)));
+    }
+    (text, counted.len() as u64)
 }
 
 #[cfg(test)]
@@ -1656,6 +1684,22 @@ mod tests {
 #[cfg(test)]
 mod decode_floor_tests {
     use super::*;
+
+    /// A generated prompt is as long as it says, by the tokenizer's own
+    /// count of the text sent, and within 2% of the length asked for (one
+    /// token for short prompts): the bare decode of random ids was 18% over.
+    #[test]
+    fn a_generated_prompt_tokenizes_to_its_stated_length() {
+        let tokenizer = tests::test_tokenizer();
+        for want in [0u64, 1, 2, 16, 200, 1000, 4000] {
+            for _ in 0..5 {
+                let (text, stated) = text_of_length(&tokenizer, want);
+                let counted = tokenizer.encode(text.as_str(), false).unwrap().get_ids().len() as u64;
+                assert_eq!(counted, stated, "the stated length is the text's own count");
+                assert!(stated.abs_diff(want) <= (want / 50).max(1), "asked {want}, got {stated}");
+            }
+        }
+    }
 
     fn opts(num: Option<u64>, min: u64, max: u64, variance: u64) -> TokenizeOptions {
         TokenizeOptions {
