@@ -6,7 +6,9 @@
 
 pub mod checks;
 pub mod cost;
+pub mod hist;
 pub mod hub;
+pub mod open_loop;
 pub mod record;
 pub mod slo;
 pub mod soak;

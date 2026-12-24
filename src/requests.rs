@@ -1694,9 +1694,16 @@ mod decode_floor_tests {
         for want in [0u64, 1, 2, 16, 200, 1000, 4000] {
             for _ in 0..5 {
                 let (text, stated) = text_of_length(&tokenizer, want);
-                let counted = tokenizer.encode(text.as_str(), false).unwrap().get_ids().len() as u64;
+                let counted = tokenizer
+                    .encode(text.as_str(), false)
+                    .unwrap()
+                    .get_ids()
+                    .len() as u64;
                 assert_eq!(counted, stated, "the stated length is the text's own count");
-                assert!(stated.abs_diff(want) <= (want / 50).max(1), "asked {want}, got {stated}");
+                assert!(
+                    stated.abs_diff(want) <= (want / 50).max(1),
+                    "asked {want}, got {stated}"
+                );
             }
         }
     }
@@ -1741,8 +1748,14 @@ mod decode_floor_tests {
     /// alone forces nothing.
     #[test]
     fn only_a_fixed_length_is_exact() {
-        assert_eq!(opts(Some(1000), 1000, 1000, 0).sample_decode(), (Some(1000), Some(1000)));
-        assert_eq!(opts(Some(1000), 0, 1000, 0).sample_decode(), (Some(1000), None));
+        assert_eq!(
+            opts(Some(1000), 1000, 1000, 0).sample_decode(),
+            (Some(1000), Some(1000))
+        );
+        assert_eq!(
+            opts(Some(1000), 0, 1000, 0).sample_decode(),
+            (Some(1000), None)
+        );
         assert_eq!(TokenizeOptions::new().sample_decode(), (None, None));
     }
 
@@ -1756,7 +1769,9 @@ mod decode_floor_tests {
             stream: true,
             stop: None,
             temperature: 0.0,
-            stream_options: OpenAIStreamOptions { include_usage: true },
+            stream_options: OpenAIStreamOptions {
+                include_usage: true,
+            },
         })
         .unwrap()
     }
@@ -1765,12 +1780,23 @@ mod decode_floor_tests {
     /// fields are absent, not null, so a strict server is not sent them.
     #[test]
     fn the_extension_fields_are_sent_only_with_a_floor() {
-        let plain = body(&TextGenerationRequest { num_decode_tokens: Some(200), ..Default::default() });
+        let plain = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            ..Default::default()
+        });
         assert!(plain.get("min_tokens").is_none() && plain.get("ignore_eos").is_none());
-        let exact = body(&TextGenerationRequest { num_decode_tokens: Some(200), min_decode_tokens: Some(200), ..Default::default() });
+        let exact = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            min_decode_tokens: Some(200),
+            ..Default::default()
+        });
         assert_eq!(exact["min_tokens"], 200);
         assert_eq!(exact["ignore_eos"], true);
-        let floor = body(&TextGenerationRequest { num_decode_tokens: Some(200), min_decode_tokens: Some(50), ..Default::default() });
+        let floor = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            min_decode_tokens: Some(50),
+            ..Default::default()
+        });
         assert_eq!(floor["min_tokens"], 50);
         assert!(floor.get("ignore_eos").is_none());
     }

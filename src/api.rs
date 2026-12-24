@@ -123,11 +123,11 @@ pub async fn run_benchmark(
     .await
 }
 
-type Generator = Arc<Mutex<dyn TextRequestGenerator + Send>>;
+pub(crate) type Generator = Arc<Mutex<dyn TextRequestGenerator + Send>>;
 /// What scheduled runs send: chains of one request, or a conversation's turns.
-type Schedule = Vec<Vec<Arc<TextGenerationRequest>>>;
+pub(crate) type Schedule = Vec<Vec<Arc<TextGenerationRequest>>>;
 
-fn build_workload(
+pub(crate) fn build_workload(
     workload: Workload,
     tokenizer: Arc<Tokenizer>,
     prompt_options: Option<TokenizeOptions>,

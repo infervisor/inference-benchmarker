@@ -57,7 +57,7 @@ pub struct BenchmarkEvent {
 }
 
 impl BenchmarkEvent {
-    fn started(id: &str, scheduler_type: ExecutorType) -> Self {
+    pub(crate) fn started(id: &str, scheduler_type: ExecutorType) -> Self {
         Self {
             id: id.to_string(),
             scheduler_type,
