@@ -247,6 +247,21 @@ let report = run_benchmark(config, target, Workload::Requests(requests), tokeniz
 - `report` is the same `BenchmarkReportWriter` the CLI writes as JSON; it serializes and deserializes.
 - Fire `stop` to cancel: the error downcasts to `Cancelled`, which holds the steps that finished.
 
+### Open-loop levels
+
+`open_loop::OpenLoop` measures one request rate at a time for a caller that picks the next rate from the last result.
+Requests leave on a seeded Poisson (or constant) schedule, whether or not earlier ones have finished. A level is a
+warm-up, a measured window and a bounded drain.
+
+* Every arrival in the window is accounted for: scheduled = dispatched + skipped, and dispatched = succeeded + failed +
+  outstanding.
+* Latency is about the requests that arrived in the window, however late they finished; throughput counts only what
+  finished inside it.
+* `itl` holds every gap between received chunks; `tpot` is one request's average time per output token.
+* `OpenLoopResult::merge` adds repetitions up by merging their histograms, so a percentile is never an average of
+  percentiles.
+* `generator_late()` says that requests left late: the result then describes the load generator, not the server.
+
 ### Soak tests
 
 `BenchmarkKind::Soak` holds `max_vus` users for `duration` (up to hours) and reports it in equal

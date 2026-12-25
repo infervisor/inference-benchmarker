@@ -28,6 +28,11 @@ pub struct TextGenerationRequest {
     /// Prompt tokens, including `history`.
     pub num_prompt_tokens: u64,
     pub num_decode_tokens: Option<u64>,
+    /// The fewest tokens the answer may have (`min_tokens` in the request),
+    /// from a decode option with a floor. Equal to `num_decode_tokens`, the
+    /// answer has exactly that length: the server is told to ignore its
+    /// end-of-sequence token as well.
+    pub min_decode_tokens: Option<u64>,
     /// Messages sent before `prompt`: the system prompt and earlier turns.
     pub history: Vec<OpenAITextGenerationMessage>,
     pub conversation_id: Option<String>,
@@ -144,6 +149,13 @@ pub struct OpenAITextGenerationRequest {
     pub model: String,
     pub messages: Vec<OpenAITextGenerationMessage>,
     pub max_tokens: Option<u64>,
+    /// vLLM, SGLang and plowrt extension: no end of sequence before this
+    /// many tokens. Left out unless the decode option has a floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tokens: Option<u64>,
+    /// Same servers: generate up to `max_tokens` whatever the model emits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_eos: Option<bool>,
     pub stream: bool,
     pub stop: Option<String>,
     pub temperature: f64,
@@ -205,6 +217,8 @@ impl TextGenerationBackend for OpenAITextGenerationBackend {
             model: self.model_name.clone(),
             messages: request.messages(),
             max_tokens: request.num_decode_tokens,
+            min_tokens: request.min_decode_tokens,
+            ignore_eos: request.exact_decode().then_some(true),
             stream: true,
             stop: None,
             temperature: 0.0,
@@ -408,6 +422,24 @@ impl TokenizeOptions {
             sample_num_tokens(num_tokens, self.min_tokens, self.max_tokens, self.variance)
         })
     }
+
+    /// Draw an answer length and the floor the server is asked to honour:
+    /// `(max, min)`. A floor exists only when `min_tokens` is set, and never
+    /// exceeds the draw, so `min <= max` whatever the options say.
+    pub fn sample_decode(&self) -> (Option<u64>, Option<u64>) {
+        let drawn = self.sample();
+        let floor = drawn
+            .filter(|_| self.min_tokens > 0)
+            .map(|n| self.min_tokens.min(n));
+        (drawn, floor)
+    }
+}
+
+impl TextGenerationRequest {
+    /// The answer must be exactly `num_decode_tokens` long.
+    pub fn exact_decode(&self) -> bool {
+        self.min_decode_tokens.is_some() && self.min_decode_tokens == self.num_decode_tokens
+    }
 }
 
 impl Default for TokenizeOptions {
@@ -535,6 +567,10 @@ impl ConversationTextRequestGenerator {
                             }
                         };
                     let first = turn_idx == 0;
+                    let (decode, decode_floor) = decode_tokenize_opts
+                        .as_ref()
+                        .map(TokenizeOptions::sample_decode)
+                        .unwrap_or_default();
                     requests.lock().expect("requests lock").insert(
                         ids[turn_idx],
                         ConversationTurnRequest {
@@ -546,9 +582,8 @@ impl ConversationTextRequestGenerator {
                                 prompt,
                                 num_prompt_tokens: num_tokens
                                     + if first { system_tokens } else { 0 },
-                                num_decode_tokens: decode_tokenize_opts
-                                    .as_ref()
-                                    .and_then(TokenizeOptions::sample),
+                                num_decode_tokens: decode,
+                                min_decode_tokens: decode_floor,
                                 history: if first { system.clone() } else { Vec::new() },
                                 conversation_id: Some(entry.id.clone()),
                                 turn: turn_idx as u32,
@@ -762,22 +797,53 @@ impl SyntheticRequestGenerator {
 impl TextRequestGenerator for SyntheticRequestGenerator {
     fn generate_request(&mut self) -> TextGenerationRequest {
         let num_tokens = self.prompt_options.sample().unwrap_or(1);
-        let vocab = self.tokenizer.get_vocab_size(false).max(1) as u32;
-        let mut rng = rand::rng();
-        let ids: Vec<u32> = (0..num_tokens)
-            .map(|_| rng.random_range(0..vocab))
-            .collect();
+        let (prompt, num_prompt_tokens) = text_of_length(&self.tokenizer, num_tokens);
+        let (decode, decode_floor) = self
+            .decode_options
+            .as_ref()
+            .map(TokenizeOptions::sample_decode)
+            .unwrap_or_default();
         TextGenerationRequest {
-            prompt: self.tokenizer.decode(&ids, true).unwrap_or_default(),
-            num_prompt_tokens: num_tokens,
-            num_decode_tokens: self
-                .decode_options
-                .as_ref()
-                .and_then(TokenizeOptions::sample),
+            prompt,
+            num_prompt_tokens,
+            num_decode_tokens: decode,
+            min_decode_tokens: decode_floor,
             ..Default::default()
         }
     }
     fn callback(&mut self, _request: Arc<TextGenerationRequest>, _response: &str) {}
+}
+
+/// Text the tokenizer counts as `num_tokens` tokens, and that count.
+///
+/// Random token ids do not survive a round trip: decoded and tokenized
+/// again, as a server does, they come back as more tokens (about a fifth
+/// more), so a "1,000-token" prompt measured 1,180. The text is therefore
+/// re-tokenized and cut or topped up until its own count is the target; the
+/// count returned is always the tokenizer's count of the returned text, so
+/// a round that does not converge is reported as it is, not as the target.
+pub fn text_of_length(tokenizer: &Tokenizer, num_tokens: u64) -> (String, u64) {
+    let vocab = tokenizer.get_vocab_size(false).max(1) as u32;
+    let want = usize::try_from(num_tokens).unwrap_or(usize::MAX);
+    let mut rng = rand::rng();
+    let mut ids: Vec<u32> = (0..want).map(|_| rng.random_range(0..vocab)).collect();
+    let mut text = String::new();
+    let mut counted: Vec<u32> = Vec::new();
+    for _ in 0..8 {
+        text = tokenizer.decode(&ids, true).unwrap_or_default();
+        counted = tokenizer
+            .encode(text.as_str(), false)
+            .map(|e| e.get_ids().to_vec())
+            .unwrap_or_default();
+        if counted.len() == want {
+            break;
+        }
+        ids = counted.clone();
+        ids.truncate(want);
+        let missing = want.saturating_sub(ids.len());
+        ids.extend((0..missing).map(|_| rng.random_range(0..vocab)));
+    }
+    (text, counted.len() as u64)
 }
 
 #[cfg(test)]
@@ -1612,5 +1678,126 @@ mod tests {
         // check that next turn is a first turn
         let req = generator.generate_request();
         assert!(req.prompt.starts_with("How to tell if a customer segment"));
+    }
+}
+
+#[cfg(test)]
+mod decode_floor_tests {
+    use super::*;
+
+    /// A generated prompt is as long as it says, by the tokenizer's own
+    /// count of the text sent, and within 2% of the length asked for (one
+    /// token for short prompts): the bare decode of random ids was 18% over.
+    #[test]
+    fn a_generated_prompt_tokenizes_to_its_stated_length() {
+        let tokenizer = tests::test_tokenizer();
+        for want in [0u64, 1, 2, 16, 200, 1000, 4000] {
+            for _ in 0..5 {
+                let (text, stated) = text_of_length(&tokenizer, want);
+                let counted = tokenizer
+                    .encode(text.as_str(), false)
+                    .unwrap()
+                    .get_ids()
+                    .len() as u64;
+                assert_eq!(counted, stated, "the stated length is the text's own count");
+                assert!(
+                    stated.abs_diff(want) <= (want / 50).max(1),
+                    "asked {want}, got {stated}"
+                );
+            }
+        }
+    }
+
+    fn opts(num: Option<u64>, min: u64, max: u64, variance: u64) -> TokenizeOptions {
+        TokenizeOptions {
+            num_tokens: num,
+            min_tokens: min,
+            max_tokens: max,
+            variance,
+        }
+    }
+
+    /// For every small option set: a floor exists only with a target and a
+    /// `min_tokens`, never exceeds the drawn length, and a request is exact
+    /// only when the floor equals it.
+    #[test]
+    fn a_floor_never_exceeds_the_drawn_length() {
+        for num in [None, Some(0), Some(1), Some(7), Some(1000)] {
+            for min in [0, 1, 7, 1000, u64::MAX] {
+                for max in [0, 1, 7, 1000, u64::MAX] {
+                    for variance in [0, 3] {
+                        let (drawn, floor) = opts(num, min, max, variance).sample_decode();
+                        assert_eq!(drawn.is_some(), num.is_some());
+                        assert_eq!(floor.is_some(), num.is_some() && min > 0);
+                        if let (Some(d), Some(f)) = (drawn, floor) {
+                            assert!(f <= d, "{num:?} {min} {max}: floor {f} over {d}");
+                        }
+                        let request = TextGenerationRequest {
+                            num_decode_tokens: drawn,
+                            min_decode_tokens: floor,
+                            ..Default::default()
+                        };
+                        assert_eq!(request.exact_decode(), floor.is_some() && floor == drawn);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fixed-length option a leaderboard profile uses is exact; a cap
+    /// alone forces nothing.
+    #[test]
+    fn only_a_fixed_length_is_exact() {
+        assert_eq!(
+            opts(Some(1000), 1000, 1000, 0).sample_decode(),
+            (Some(1000), Some(1000))
+        );
+        assert_eq!(
+            opts(Some(1000), 0, 1000, 0).sample_decode(),
+            (Some(1000), None)
+        );
+        assert_eq!(TokenizeOptions::new().sample_decode(), (None, None));
+    }
+
+    fn body(request: &TextGenerationRequest) -> serde_json::Value {
+        serde_json::to_value(OpenAITextGenerationRequest {
+            model: "m".into(),
+            messages: vec![],
+            max_tokens: request.num_decode_tokens,
+            min_tokens: request.min_decode_tokens,
+            ignore_eos: request.exact_decode().then_some(true),
+            stream: true,
+            stop: None,
+            temperature: 0.0,
+            stream_options: OpenAIStreamOptions {
+                include_usage: true,
+            },
+        })
+        .unwrap()
+    }
+
+    /// A request without a floor is the plain OpenAI body: the extension
+    /// fields are absent, not null, so a strict server is not sent them.
+    #[test]
+    fn the_extension_fields_are_sent_only_with_a_floor() {
+        let plain = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            ..Default::default()
+        });
+        assert!(plain.get("min_tokens").is_none() && plain.get("ignore_eos").is_none());
+        let exact = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            min_decode_tokens: Some(200),
+            ..Default::default()
+        });
+        assert_eq!(exact["min_tokens"], 200);
+        assert_eq!(exact["ignore_eos"], true);
+        let floor = body(&TextGenerationRequest {
+            num_decode_tokens: Some(200),
+            min_decode_tokens: Some(50),
+            ..Default::default()
+        });
+        assert_eq!(floor["min_tokens"], 50);
+        assert!(floor.get("ignore_eos").is_none());
     }
 }
